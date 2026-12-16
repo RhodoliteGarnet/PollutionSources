@@ -1,0 +1,407 @@
+---
+title: "Puget Sound Air Pollution Sources"
+subtitle: "Project for GIS Spatial Analysis with Python and R"
+author: "Marie Ammerman"
+date: December, 15 2026
+format:
+  html:
+    toc: false
+    toc-depth: 3
+    code-fold: false
+    embed-resources: true
+    respect-user-color-scheme: true
+    theme: 
+        light: minty
+        dark: vapor
+echo: false
+engine: knitr
+include: false
+---
+
+```{r}
+#| label: load-packages
+#| include: false
+library(dplyr)
+library(tidygeocoder)
+library(rmarkdown)
+library(tidyverse)
+library(sf)
+library(leaflet)
+library(arcgislayers)
+library(terra)
+library(leafpop)
+library(units)
+library(leaflegend)
+library(readr)
+source("geocode_addresses.R")
+source("sort_categories.R")
+```
+
+#### How the map was created:
+
+- The following data was obtained through a records request to the Puget Sound Clean Air Agency (PSCAA): .csv files of active registered sources of pollution in their jurisdiction, typical pollutants and the concerns associated with them, complaints from the public they have received about registered sources, and notices of violation the agency has issued. 
+- A WSDOT hosted layer of Washington highways was used to create 150 m buffers representing degraded air quality around highways and interstates. A hosted layer of Washington county boundaries was used to create a layer outlining the PSCAA jurisdiction of King, Pierce, Snohomish, and Kitsap counties.
+
+- Scripts were written to:
+
+1.  Load and clean data - standardizing street names and registration numbers, removing extraneous information from addresses, replace NAs where appropriate, joining key PSCAA data into one data frame.
+
+2.  Sort registered source data into the following groups based on Naics Code (type of business):
+
+| Business Type                 | Naics Code                        | Number |
+|-------------------------------|-----------------------------------|--------|
+| Airports                      | 481111                            | 4      |
+| Asphalt                       | 324121 or 324122                  | 22     |
+| Cement and Lime Manufacturing | 327310 or 327410                  | 3      |
+| Coffee                        | 311920                            | 96     |
+| Compost                       | 325314                            | 10     |
+| Crematories                   | 812210, 812220, or 812910         | 39     |
+| Food Manufacturing            | 311119-312140 (except coffee)     | 27     |
+| Gas stations                  | Marked as such in database        | 1236   |
+| General Manufacturing         | 314999-339999 not already grouped | 299    |
+| Marijuana                     | 0                                 | 133    |
+| Petroleum refinery            | 324110                            | 1      |
+| Power plants                  | 221112 or 221117                  | 4      |
+| Sawmills                      | 321113                            | 6      |
+| Sewage treatment              | 221320 or 562991                  | 38     |
+| Spray paint                   | 811121                            | 413    |
+| Waste Treatment and Disposal  | 562211, 562212, or 562219         | 21     |
+
+3.  Use tidygeocoder to obtain coordinates for each source since the registered source data contained addresses and not coordinate or geometry columns.
+4.  Create an interactive map using leaflet.
+
+```{r}
+#| label: load_clean
+# set CRS Convert to EPSG:3857 or 4326 before mapping. 
+# Any analysis to be done in EPSG:32610
+# Load all data, then clean and join
+
+analysis_crs <- 32610 
+#map_crs <- 3857 #web mercator
+map_crs <- 4326 #wgs84
+
+# read in data
+pscaa_sources <- read.csv("PSCAA_Active_Registered_Sources.csv")
+main_pollutants <- read.csv("Typical_Pollutants.csv")
+naics_index <- read.csv("USCB_NaicsCodes.csv")
+complaints <- read_csv("PSCAAComplaintCases.csv", col_select = c(CaseType, Entered, SourceId))
+violations <- read_csv("PSCAANoticesofViolation.csv", 
+                        col_select = c(Novtype, ViolationDate, AllSourceCodes))
+pollutant_categories <- c("Airports", "Asphalt", "Cement and Lime Manufacturing",
+       "Coffee Roasters", "Compost", "Crematories", "Food Manufacturing", "Gas Stations", "General Manufacturing", "Marijuana Producers", "Petroleum Refinery", "Power Plants", "Sawmills", "Sewage Treatment", "Spray Paint", "Waste Treatment and Disposal")
+
+# Washington counties feature layer, load only Puget Sound:
+counties_layer <- arc_read("https://services.arcgis.com/IYrj3otxNjPsrTRD/arcgis/rest/services/Washington_Counties/FeatureServer/0", crs = analysis_crs) |> 
+   filter(MPO == "PSRC")
+
+# WSDOT highways and interstates
+highway_layer <- arc_read("https://data.wsdot.wa.gov/arcgis/rest/services/Shared/StateRoutes/MapServer/0", crs = analysis_crs) |>
+   mutate(RT_TYPEA = str_replace_all(RT_TYPEA, "\\bIS\\b", "Interstate"))
+
+#-------------------------------------------------------------
+# Replace non-standard addresses, remove extraneous info
+# Create a new column CleanStreet that is optimally formatted for geocoding
+replacements <- c("\\bDrive\\b"  = "Dr",
+                  "\\bStreet\\b" = "St",
+                  "\\bAvenue\\b" = "Ave",
+                  "\\bBoulevard\\b" = "Blvd",
+                  "\\bRoad\\b" = "Rd",
+                  "\\bHighway\\b" = "Hwy",
+                  "\\bWay\\b" = "Wy",
+                  "\\bSuite\\b" = "Ste")
+
+complaints <- complaints |> mutate(RegNumber = str_remove(SourceId, "R\\-\\-")) 
+complaint_counts <- complaints |> count(RegNumber, sort = TRUE, name = "Complaints")
+
+violations <- violations |> mutate(RegNumber = str_remove(AllSourceCodes, "\\ .*$"))
+violation_counts <- violations |> count(RegNumber, sort = TRUE, name = "Violations")
+
+pscaa_sources <- pscaa_sources |> 
+  filter_out(SourceStreet == "MOBILE" | SourceStreet == "Mobile" | SourceCity == "") |>
+  mutate(SourceStreet = str_replace_all(SourceStreet, replacements)) |>
+  mutate(CleanStreet = str_remove(SourceStreet, "\\(.*$")) |>
+  left_join(main_pollutants, by = join_by(NaicsCode)) |>
+  left_join(complaint_counts, by = join_by(RegNumber)) |>
+  left_join(violation_counts, by = join_by(RegNumber)) |>
+  replace_na(list(Complaints = 0, Violations = 0, PotentialContaminants = "Unknown", 
+            PotentialConcerns = "Unknown"))
+
+```
+
+```{r}
+#| label: buffer highways
+# snap county boundaries to each other with 50 m tolerance,
+# then create a regional boundary which is used to also clip highways
+# create 150 m buffer around highways to represent degraded air quality
+tolerance <- set_units(50, "m")         
+pscaa_region <- st_snap(counties_layer, counties_layer, tolerance = tolerance) |>
+   st_union()
+regional_highways <- st_intersection(highway_layer, st_geometry(pscaa_region)) 
+highway_buffer <- st_buffer(regional_highways, dist = 150) |>
+  st_transform(crs=map_crs)
+
+# transform from analysis CRS to mapping CRS
+regional_highways <- st_transform(regional_highways, crs=map_crs)
+pscaa_region <- st_transform(pscaa_region, crs=map_crs)
+region_center <- pscaa_region |> st_centroid() |> st_coordinates()
+# save highway and jurisdiction layers in case the data isn't available online
+saveRDS(list(regional_highways, pscaa_region, highway_buffer, region_center), "highways_pscaaregion.rds")
+```
+
+```{r}
+#| label: call_script_filter_geocode_crs
+#all_sf <- sort_categories(pscaa_sources, map_crs) # use to create new data from 
+#                                                    sort_categories.R
+all_sf <- readRDS("pollutant_data.rds") # read saved data from previous run to save time
+```
+
+```{r}
+#| label: leaflet interactive map
+#| fig-height: 8
+#| out-width: "90%"
+#| column: screen
+#| include: true
+# set colors for map, aligned with pollutant_categories
+color_palette <- c("#2cc8c0", "#0a058e", "#f15dc2", "#4a1604", "#1b7f1e", 
+              "#ae3133", "#3f68ce", "#ed6925", "#2b6d6b", "#52E74B", "#5e0f88", "#fde725", "#cf8516", "#6f5944", "#a52997", "Black")
+legend_items <- c(pollutant_categories, "Highways/Interstates", "Road Pollution", "PSCAA Jurisdiction")
+# additional nice colors
+  #c("#b5de2b", "#5ec962", "#21918c", "#3b528b", "#440154", "#1b0c41",  "#781c6d", "#a52c60", "#fd9668", "#fb9f3a", "#0078f8")
+
+leaflet() |>
+  setView(lng = -122.35, lat = region_center[2]+0.1, zoom = 9) |>
+#  addTiles(group = "Open Street Map") |>
+  addProviderTiles(providers$Stadia.AlidadeSmooth, group = "Gray Basemap") |>
+  addProviderTiles(providers$Stadia.OSMBright, group = "Street Map") |>
+#  addProviderTiles("Esri.WorldGrayCanvas", group = "Gray Basemap") |>
+ # addWMSTiles(
+ #   "https://www.mrlc.gov/geoserver/mrlc_display/#NLCD_2021_Land_Cover_L48/wms",
+ #   layers  = "NLCD_2021_Land_Cover_L48",
+ #   options = WMSTileOptions(format = "image/png", #transparent = TRUE, opacity = 0.55),
+ #   attribution = "MRLC NLCD 2021 (WMS)"
+ # ) |>
+ # add jurisdiction boundary and highways with their buffer
+    addPolylines(data = regional_highways, color = "Black", 
+              opacity = 1, fillOpacity = 0.5, weight = 1,
+              label = ~sprintf("%s %s", RT_TYPEA, DISPLAY)) |>
+    addPolygons(data = pscaa_region, color = "#816e54", 
+              opacity = 1, fillOpacity = 0, weight = 5) |>
+    addPolygons(data = highway_buffer, color = "#b1a979", 
+              opacity = 1, fillOpacity = 0.4, weight = 1) |>
+ # add all pollutant categories
+    addCircleMarkers(data = all_sf$airports, radius = 6,
+                   color = color_palette[1], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group = "Airports", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$asphalt, radius = 6,
+                   color = color_palette[2], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group = "Asphalt",   
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$cement_lime, radius = 6,
+                   color = color_palette[3], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Cement and Lime Manufacturing", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$coffee, radius = 6,
+                   color = color_palette[4], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group = "Coffee Roasters", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |> 
+    addCircleMarkers(data = all_sf$compost, radius = 6,
+                   color = color_palette[5], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Compost", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$crematory, radius = 6,
+                   color = color_palette[6], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Crematories", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$food, radius = 6,
+                   color = color_palette[7], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Food Manufacturing", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$gas_stations, radius = 6,
+                   color = color_palette[8], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Gas Stations",
+#                   clusterOptions = markerClusterOptions(), 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>  
+    addCircleMarkers(data = all_sf$gen_manuf, radius = 6,
+                   color = color_palette[9], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="General Manufacturing",
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$landfill, radius = 6,
+                   color = color_palette[16], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Waste Treatment and Disposal",
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$marijuana, radius = 6,
+                   color = color_palette[10], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Marijuana Producers",
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+    addCircleMarkers(data = all_sf$petro, radius = 6,
+                   color = color_palette[11], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Petroleum Refinery", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |> 
+    addCircleMarkers(data = all_sf$power_plant, radius = 6,
+                   color = color_palette[12], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Power Plants", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>    
+    addCircleMarkers(data = all_sf$sawmill, radius = 6,
+                   color = color_palette[13], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Sawmills", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |> 
+    addCircleMarkers(data = all_sf$sewage, radius = 6, 
+                    color = color_palette[14], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s: %s", NaicsDescription, SourceName), 
+                   group ="Sewage Treatment", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit , "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>
+
+    addCircleMarkers(data = all_sf$spray_paint, radius = 6,
+                   color = color_palette[15], fillOpacity = 1, stroke = FALSE,
+                   label = ~sprintf("%s", SourceName), group ="Spray Paint", 
+                   popup = ~paste0(
+                          "<b>Name:</b> ", SourceName, "<br>",
+                          "<b>Naics Category:</b> ", NaicsDescription, "<br>",
+                          "<b>Permitted:</b> ", OperatingPermit, "<br>",
+                          "<b>Emissions Tracked:</b> ", EmissionTracked, "<br>",
+                          "<b>Potential Contaminants:</b> ", PotentialContaminants, "<br>",
+                          "<b>Potential Concerns:</b> ", PotentialConcerns, "<br>",
+                          "<b>Violations:</b> ", Violations, "<br>",
+                          "<b>Complaints:</b> ", Complaints)) |>         
+    addLayersControl(baseGroups = c("Gray Basemap", "Street Map"),
+                    overlayGroups = pollutant_categories) |>
+    addLegendSymbol(values = factor(legend_items, levels = legend_items),
+                    shape = c(rep("circle", 16), "line", "rect", "line"),
+                    color = c(color_palette, "black","#b1a979", "#816e54"),
+                    fillColor = c(color_palette, "black", "#b1a979", "#816e54"),
+                    strokeWidth = c(rep(1, 16), 2, 2, 6),
+                    width = c(rep(20, 16), 30, 30, 30),     
+                    height = 20, position = "bottomleft", opacity = 1) |>
+    
+    hideGroup(c("Gas Stations", "Spray Paint","General Manufacturing")) |>
+    addScaleBar(position = "bottomright", options = scaleBarOptions(maxWidth = 150, metric = 
+      FALSE)) |>   
+    addMiniMap(width = 50, height = 50)
+# 
+
+```
+
+::: column-screen
+![](AirPollutants.jpg){width="90%"}
+:::
